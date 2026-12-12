@@ -78,15 +78,20 @@ def make_model(d: dict, mask, C: float, gamma: float):
     return model, idx
 
 
-def cv_accuracy(d: dict, mask, logC: float, logG: float) -> float:
-    """Fitness F = rata-rata akurasi 5-fold CV stratified pada data latih."""
+def cv_folds(d: dict, mask, logC: float, logG: float) -> list:
+    """Akurasi tiap lipatan dari 5-fold CV stratified pada data latih."""
     model, idx = make_model(d, mask, 10 ** logC, 10 ** logG)
     X, y = d["Xtr"][:, idx], d["ytr"]
     accs = []
     for tr, va in d["folds"]:
         model.fit(X[tr], y[tr])
-        accs.append(accuracy_score(y[va], model.predict(X[va])))
-    return float(np.mean(accs))
+        accs.append(float(accuracy_score(y[va], model.predict(X[va]))))
+    return accs
+
+
+def cv_accuracy(d: dict, mask, logC: float, logG: float) -> float:
+    """Fitness F = rata-rata akurasi 5-fold CV stratified pada data latih."""
+    return float(np.mean(cv_folds(d, mask, logC, logG)))
 
 
 def better(a: dict, b: dict) -> bool:
@@ -142,8 +147,9 @@ def _repair(chrom, n, rng):
 
 
 def run_ga(d: dict, seed: int, Pc: float = 0.7, Pm: float = 0.01, pop_size: int = 20,
-           budget: int = BUDGET, callback=None) -> dict:
-    """Roulette, crossover dua titik, mutasi bit, elitism 1 individu."""
+           budget: int = BUDGET, callback=None, trace: bool = False) -> dict:
+    """Roulette, crossover dua titik, mutasi bit, elitism 1 individu.
+    trace=True juga mengembalikan fitness seluruh populasi tiap generasi (tanpa mengubah hasil)."""
     rng = np.random.default_rng(seed)
     n = d["n_feat"]
     L = n + 2 * NBITS
@@ -157,6 +163,7 @@ def run_ga(d: dict, seed: int, Pc: float = 0.7, Pm: float = 0.01, pop_size: int 
         return s
 
     pop = [evaluate(_repair(rng.integers(0, 2, L), n, rng)) for _ in range(min(pop_size, budget))]
+    gens = [[s["F"] for s in pop]] if trace else None
     while len(tr.hist) < budget:
         elite = pop[0]
         for s in pop[1:]:
@@ -178,15 +185,20 @@ def run_ga(d: dict, seed: int, Pc: float = 0.7, Pm: float = 0.01, pop_size: int 
                 c[flip] = 1 - c[flip]
                 new.append(evaluate(_repair(c, n, rng)))
         pop = new if len(new) == len(pop) else new + pop[len(new):]
+        if trace:
+            gens.append([s["F"] for s in pop])
     best = dict(tr.best)
     best.pop("chrom", None)
-    return dict(best=best, hist=tr.hist[:budget], time=time.time() - t0)
+    out = dict(best=best, hist=tr.hist[:budget], time=time.time() - t0)
+    if trace:
+        out["gens"] = gens
+    return out
 
 
 # ---------------------------------------------------------------- M3: SA (multi-start + restart)
 def run_sa(d: dict, seed: int, T0: float = 0.05, alpha: float = 0.90, step: float = 0.25,
            per_level: int = 5, budget: int = BUDGET, n_init: int = 10, patience: int = 8,
-           callback=None) -> dict:
+           callback=None, trace: bool = False) -> dict:
     """Multi-start n_init titik; tetangga 50% bit fitur, 25% geser C, 25% geser gamma;
     Metropolis; pendinginan geometrik; restart ke solusi terbaik bila tidak membaik
     selama `patience` tingkat suhu."""
@@ -200,6 +212,7 @@ def run_sa(d: dict, seed: int, T0: float = 0.05, alpha: float = 0.90, step: floa
         lc, lg = rng.uniform(*LOGC_RANGE), rng.uniform(*LOGG_RANGE)
         tr.add(_sol(m, lc, lg, cv_accuracy(d, m, lc, lg)))
     cur, T, stall, restarts = tr.best, T0, 0, 0
+    jejak, titik_restart = [], []
     while len(tr.hist) < budget:
         F_before, k_before = tr.best["F"], tr.best["k"]
         for _ in range(per_level):
@@ -219,13 +232,21 @@ def run_sa(d: dict, seed: int, T0: float = 0.05, alpha: float = 0.90, step: floa
             cand = _sol(m, lc, lg, cv_accuracy(d, m, lc, lg))
             tr.add(cand)
             dF = cand["F"] - cur["F"]
-            if dF >= 0 or rng.random() < np.exp(dF / T):
+            terima = dF >= 0 or rng.random() < np.exp(dF / T)
+            if terima:
                 cur = cand
+            if trace:
+                jejak.append((len(tr.hist), cand["F"], cur["F"], tr.best["F"], T, bool(terima)))
         T *= alpha
         stall = 0 if (tr.best["F"] != F_before or tr.best["k"] != k_before) else stall + 1
         if stall >= patience:
             cur, T, stall, restarts = tr.best, T0, 0, restarts + 1
-    return dict(best=tr.best, hist=tr.hist, time=time.time() - t0, restarts=restarts)
+            titik_restart.append(len(tr.hist))
+    out = dict(best=tr.best, hist=tr.hist, time=time.time() - t0, restarts=restarts)
+    if trace:
+        out["jejak"] = jejak
+        out["restart_di"] = titik_restart
+    return out
 
 
 # ---------------------------------------------------------------- evaluasi data uji
@@ -241,3 +262,113 @@ def evaluate_test(d: dict, best: dict) -> dict:
                 F1=f1_score(d["yte"], pred, zero_division=0),
                 balanced_acc=balanced_accuracy_score(d["yte"], pred),
                 TP=int(tp), FP=int(fp), FN=int(fn), TN=int(tn))
+
+
+# ---------------------------------------------------------------- ilustrasi perhitungan (untuk dashboard)
+def ilustrasi_rs(d: dict, seed: int = 0, n_show: int = 4) -> list:
+    """Beberapa sampel random search: u ~ U(0,1) -> log10 C dan log10 gamma -> fitness."""
+    rng = np.random.default_rng(seed)
+    full = np.ones(d["n_feat"], bool)
+    rows = []
+    for i in range(n_show):
+        lc, lg = rng.uniform(*LOGC_RANGE), rng.uniform(*LOGG_RANGE)
+        rows.append(dict(sampel=i + 1, log10C=lc, C=10 ** lc, log10g=lg, gamma=10 ** lg,
+                         F=cv_accuracy(d, full, lc, lg)))
+    return rows
+
+
+def ilustrasi_ga(d: dict, seed: int = 0, Pc: float = 0.7, Pm: float = 0.02, n_pop: int = 6) -> dict:
+    """Satu langkah GA dengan angka sungguhan: dekode, fitness, roulette, crossover, mutasi, elitism.
+    Populasi diperkecil menjadi n_pop agar mudah ditampilkan (run sebenarnya memakai 20)."""
+    rng = np.random.default_rng(seed)
+    n = d["n_feat"]
+    L = n + 2 * NBITS
+    pop = []
+    for _ in range(n_pop):
+        ch = _repair(rng.integers(0, 2, L), n, rng)
+        m, lc, lg = _decode(ch, n)
+        folds = cv_folds(d, m, lc, lg)
+        pop.append(dict(chrom=ch, mask=m, logC=lc, logG=lg, F=float(np.mean(folds)), folds=folds, k=int(m.sum())))
+    F = np.array([p["F"] for p in pop])
+    prob = F / F.sum()
+    cum = np.cumsum(prob)
+    r = rng.random(2)
+    a, b = int(np.searchsorted(cum, r[0])), int(np.searchsorted(cum, r[1]))
+    u_c = float(rng.random())
+    i, j = (int(x) for x in np.sort(rng.choice(np.arange(1, L), 2, replace=False)))
+    c1, c2 = pop[a]["chrom"].copy(), pop[b]["chrom"].copy()
+    crossed = u_c < Pc
+    if crossed:
+        c1[i:j], c2[i:j] = pop[b]["chrom"][i:j], pop[a]["chrom"][i:j]
+    before_mut = [c1.copy(), c2.copy()]
+    flips = []
+    for c in (c1, c2):
+        f = np.flatnonzero(rng.random(L) < Pm)
+        c[f] = 1 - c[f]
+        _repair(c, n, rng)
+        flips.append(f.tolist())
+    kids = []
+    for c in (c1, c2):
+        m, lc, lg = _decode(c, n)
+        kids.append(dict(chrom=c, mask=m, logC=lc, logG=lg, F=cv_accuracy(d, m, lc, lg), k=int(m.sum())))
+    elite = 0
+    for q in range(1, n_pop):
+        if better(pop[q], pop[elite]):
+            elite = q
+    vC = int("".join(map(str, pop[0]["chrom"][n:n + NBITS])), 2)
+    vG = int("".join(map(str, pop[0]["chrom"][n + NBITS:])), 2)
+    return dict(n=n, L=L, pop=pop, prob=prob, cum=cum, r=r, a=a, b=b, u_c=u_c, Pc=Pc, Pm=Pm, crossed=crossed,
+                cut=(i, j), before_mut=before_mut, flips=flips, kids=kids, elite=elite, vC=vC, vG=vG)
+
+
+def ilustrasi_sa(d: dict, seed: int = 0, T0: float = 0.01, alpha: float = 0.9, step: float = 0.25,
+                 n_init: int = 10, n_steps: int = 10, per_level: int = 5) -> dict:
+    """Awal SA dengan angka sungguhan: multi-start, langkah tetangga, kriteria Metropolis, pendinginan."""
+    rng = np.random.default_rng(seed)
+    n = d["n_feat"]
+    names = d["names"]
+    starts = []
+    for _ in range(n_init):
+        m = rng.random(n) < 0.5
+        if not m.any():
+            m[rng.integers(n)] = True
+        lc, lg = rng.uniform(*LOGC_RANGE), rng.uniform(*LOGG_RANGE)
+        starts.append(_sol(m, lc, lg, cv_accuracy(d, m, lc, lg)))
+    b = 0
+    for q in range(1, n_init):
+        if better(starts[q], starts[b]):
+            b = q
+    cur = starts[b]
+    T, steps = T0, []
+    for t in range(n_steps):
+        m, lc, lg = cur["mask"].copy(), cur["logC"], cur["logG"]
+        u = rng.random()
+        if u < 0.5:
+            jj = int(rng.integers(n))
+            m[jj] = ~m[jj]
+            if not m.any():
+                m[rng.integers(n)] = True
+            gerak = f"balik bit fitur {names[jj]}: {int(not m[jj])} → {int(m[jj])}"
+        elif u < 0.75:
+            new = float(np.clip(lc + rng.choice([-1, 1]) * step, *LOGC_RANGE))
+            gerak = f"geser C: {10 ** lc:.3g} → {10 ** new:.3g}"
+            lc = new
+        else:
+            new = float(np.clip(lg + rng.choice([-1, 1]) * step, *LOGG_RANGE))
+            gerak = f"geser γ: {10 ** lg:.3g} → {10 ** new:.3g}"
+            lg = new
+        cand = _sol(m, lc, lg, cv_accuracy(d, m, lc, lg))
+        dF = cand["F"] - cur["F"]
+        if dF >= 0:
+            P, uu, ok = 1.0, None, True
+        else:
+            P = float(np.exp(dF / T))
+            uu = float(rng.random())
+            ok = uu < P
+        steps.append(dict(langkah=t + 1, T=T, gerak=gerak, F_lama=cur["F"], F_baru=cand["F"], dF=dF, P=P, u=uu,
+                          diterima=ok, k=cand["k"]))
+        if ok:
+            cur = cand
+        if (t + 1) % per_level == 0:
+            T *= alpha
+    return dict(starts=starts, best_start=b, steps=steps, T0=T0, alpha=alpha, step=step)
